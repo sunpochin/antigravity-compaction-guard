@@ -694,6 +694,12 @@ class ChaosRecoveryAndFailClosedTests(unittest.TestCase):
                 res = self._relay(md=doc)
                 self.assertEqual(res["error_code"], "INVALID_SECTIONS")
 
+        # 空白標題即使夾帶大量空白，也必須在線性時間內拒絕，不得因正則回溯卡住維護鎖。
+        long_blank_heading = "## 1. " + (" " * 20000) + "\nbody\n## 2. B\nx\n## 3. C\nx\n## 4. D\nx\n## 5. E\nx\n"
+        t0 = time.perf_counter()
+        self.assertTrue(anchor_core.validate_five_sections(long_blank_heading))
+        self.assertLess(time.perf_counter() - t0, 0.5)
+
     def test_partial_outbox_writes_recover_without_duplicate_targets(self):
         # 情境 1：receipt 已寫入 bound，但 journal 停留在 created（模擬 commit 寫入中斷）。
         first = self._relay(md=_five_sections("partial-1"), operation_id="op-p1")

@@ -3,8 +3,9 @@
 from hashlib import sha256
 import re
 
-# 標題必須含非空白字元，避免只有空白的標題通過驗證卻在 _budget 重建時失敗。
-SECTION = re.compile(r"(?m)^##[ \t]+([1-5])\.[ \t]+([^\r\n]*\S[^\r\n]*)\r?$")
+# 標題必須含非空白字元，避免只有空白的標題通過驗證卻在 _budget 重建時失敗；
+# 以互斥的 [ \t]+ 與 \S 避免 [ \t]+ 搭配 [^\r\n]* 造成二次方回溯。
+SECTION = re.compile(r"(?m)^##[ \t]+([1-5])\.[ \t]+(\S[^\r\n]*)\r?$")
 
 
 def section_parts(text):
