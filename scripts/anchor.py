@@ -10,11 +10,13 @@ redaction, and version metadata are guaranteed identical across read and write p
 """
 
 import hashlib
+import html
 import json
 import os
 import re
 import sys
 import time
+import unicodedata
 from datetime import datetime, timezone
 
 import policy as _policy
@@ -46,62 +48,196 @@ TRUNC_SUFFIX = "\n\n... [Compaction Guard: truncated]\n"
 # --- Secret Redaction ---
 
 _PEM_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+    r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
+    r"(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|"
+    r"(?:[^\r\n]*\r?\n)?(?:(?:#[^\r\n]*|Proc-Type:[^\r\n]*|DEK-Info:[^\r\n]*)\r?\n)*"
+    r"(?:(?:(?:\\r|\\n|\r?\n)[ \t]*[A-Za-z0-9+/=-]{16,}){2,}|(?:\\r|\\n|\s)*[A-Za-z0-9+/=-]{32,}))"
 )
 _KNOWN_TOKEN_RE = re.compile(
-    r"\b("
-    r"sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}|"
-    r"(?:glpat-|sk_live_|rk_live_)[A-Za-z0-9_-]{16,}|"
+    r"(?<![A-Za-z0-9])("
+    r"sk-(?:proj-|ant-|live-|test-|svcacct-)?[A-Za-z0-9_-]{16,}|"
+    r"(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|"
+    r"whsec_[A-Za-z0-9+/=_-]{16,}|"
+    r"(?:glpat|glrt|glptt|gloas|gldt)-[A-Za-z0-9_.-]{16,}|"
     r"gh[pousr]_[A-Za-z0-9_]{20,}|"
     r"github_pat_[A-Za-z0-9_]{20,}|"
     r"AIza[0-9A-Za-z_-]{20,}|"
     r"ya29\.[0-9A-Za-z_-]{20,}|"
+    r"GOCSPX-[A-Za-z0-9_-]{20,}|"
     r"(?:AKIA|ASIA)[0-9A-Z]{16}|"
-    r"xox[baprs]-[0-9A-Za-z-]{16,}|"
-    r"hf_[A-Za-z0-9]{20,}|"
+    r"xox[baprsce]-[0-9A-Za-z-]{16,}|"
+    r"xapp-\d-[A-Za-z0-9-]{16,}|"
+    r"https://hooks\.slack\.com/services/T[A-Za-z0-9_]+/B[A-Za-z0-9_]+/[A-Za-z0-9_-]+|"
+    r"SG\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}|"
+    r"[MN][A-Za-z0-9_-]{23,}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}|"
+    r"\d{8,12}:AA[A-Za-z0-9_-]{30,}|"
+    r"sbp_[0-9a-fA-F]{32,}|"
+    r"sb_secret_[A-Za-z0-9_-]{20,}|"
+    r"(?:vcp|vck)_[A-Za-z0-9_-]{20,}|"
+    r"(?i:AGE-SECRET-KEY-1)[0-9a-zA-Z]{40,}|"
+    r"(?:cfut|cfat)_[A-Za-z0-9_-]{20,}|"
+    r"(?:dop|doo)_v1_[0-9a-fA-F]{32,}|"
+    r"lin_(?:api|oauth)_[A-Za-z0-9_]{20,}|"
+    r"key-[0-9a-fA-F]{32,}|"
+    r"SK[0-9a-fA-F]{32,}|"
+    r"ddapi_[0-9a-fA-F]{32,}|"
+    r"(?:shpat|shpss)_[0-9a-fA-F]{32,}|"
+    r"PMAK-[0-9a-fA-F]{24}-[0-9a-fA-F]{34}|"
+    r"hf_[A-Za-z0-9_]{20,}|"
     r"npm_[A-Za-z0-9]{20,}|"
     r"pypi-[A-Za-z0-9_-]{20,}|"
-    r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
-    r")\b"
+    r"AccountKey=[A-Za-z0-9+/=]{20,}|"
+    r"ey[A-Za-z0-9_-]{8,}\.ey[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{10,}|\.)?"
+    r")(?![A-Za-z0-9])"
 )
-_AUTH_HDR_RE = re.compile(r"(?i)(\b(?:Bearer|Basic)\s+)[A-Za-z0-9._~+/-]{16,}=*")
+_EMBEDDED_PREFIX_TOKEN_RE = re.compile(
+    r"(?:gh[pousr]_[A-Za-z0-9_]{36}|(?:AKIA|ASIA)[0-9A-Z]{16}|(?:sk|rk)_live_[A-Za-z0-9]{16,})"
+)
+_AUTH_HDR_RE = re.compile(
+    r"(?im)"
+    r"(?:"
+    r"((?:Proxy-)?Authorization\s*:\s*(?:Digest|AWS4-HMAC-SHA256|AWS|SharedKey|Hawk)\s+)([^\r\n]+(?:\r?\n[ \t]+[^\r\n]+)*)"
+    r"|"
+    r"(WWW-Authenticate\s*:\s*(?:Digest|Bearer|Basic|NTLM)\s+)([^\r\n]+)"
+    r"|"
+    r"((?:Proxy-)?Authorization\s*:\s*(?:Bearer|Basic|Api-Key|Token|Bot|OAuth|SSWS|Negotiate|NTLM|DPoP|[A-Za-z][A-Za-z0-9_-]{2,23})\s+)(?:\"([^\"\r\n]{3,})\"|'([^'\r\n]{3,})'|(\[REDACTED(?:_[A-Z]+)?\][^\s\"';}\r\n]*|[^\s\"';}\r\n]{3,}))"
+    r"|"
+    r"\b((?:Bearer|Basic|Api-Key)\s+)([A-Za-z0-9._~+/-]{16,}=*)"
+    r"|"
+    r"((?:X-(?:Hub|Slack)-Signature(?:-256)?|Stripe-Signature)\s*:\s*(?:sha(?:256|1)=)?)(\[REDACTED(?:_[A-Z]+)?\][^\s\"';}\r\n]*|[^\s\"';}\r\n]{8,})"
+    r"|"
+    r"(?<![A-Za-z0-9-])((?:X-(?:Auth|API)-Key|X-(?:[A-Za-z0-9]+-){0,4}Token|PRIVATE-TOKEN)\s*:\s*)([^\r\n\"';}]+)"
+    r")"
+)
+_COOKIE_HDR_RE = re.compile(r"(?im)\b((?:Set-)?Cookie\s*:\s*)([^\r\n]+)")
 _CONN_URI_RE = re.compile(
-    r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/?#\s:@\"'<>]+:)([^/?#\s\"'<>]+)(@)"
+    r"(?<![A-Za-z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,31}://)"
+    r"(?:"
+    r"([^./?#\s:@\"'<>]*:)(?=[^\s\"'<>]*@)([^\s\"'<>@]+(?:@[^\s\"'<>@]+)*)(@)"
+    r"|"
+    r"([^/?#\s:@\"'<>]+:(?=[^/?#\s\"'<>@]+@))([^/?#\s\"'<>@]+)(@)"
+    r"|"
+    r"([^./?#\s:@\"'<>]{10,})(:?@)"
+    r")"
 )
-# Sensitive explicit key-value assignments (plain, JSON, YAML, quoted or unquoted)
-_SENSITIVE_KV_RE = re.compile(r"""(?ix)
-    (?<![A-Za-z0-9])
+_CLI_SECRET_RE = re.compile(
+    r"(?:"
+    r"(-u\s+|--user(?:\s+|=))(\"?)([^\s\"';|&>]+:)([^\s\"';|&>]+)\2"
+    r"|"
+    r"((?:--password|--passwd|--api-key|--secret|--token)(?:\s+|=)|(?:redis-cli(?:\s+[^\r\n;|&]+)?\s+-a\s+))(?:\"([^\"\r\n]{3,})\"|'([^'\r\n]{3,})'|([^\s\"';|&>]{4,}))"
+    r"|"
+    r"(?<=\s)(-p)([A-Za-z0-9!@#$%^&*_+=-]{6,})(?=\s|$)"
+    r"|"
+    r"\b((?:https?|all|ftp)_proxy\s*=\s*(?:https?://)?)([^./?#\s:@\"'<>]+:)([^\s@\"'<>]+)(@)"
+    r")"
+)
+_YAML_BLOCK_SECRET_RE = re.compile(
+    r"(?im)^([ \t]*[A-Za-z0-9_-]*(?:private[_-]key|secret|password|passwd|api[_-]key|access[_-]token|refresh[_-]token|auth[_-]token|credentials)[A-Za-z0-9_-]*\s*:\s*[|>][-+]?\d*(?:\s*#[^\r\n]*)?\r?\n)"
+    r"([ \t]+\S[^\r\n]*(?:(?:\r?\n[ \t]*)*\r?\n[ \t]+\S[^\r\n]*)*)"
+)
+_JSON_ARRAY_SECRET_RE = re.compile(
+    r"(?ix)(?<!\\)(?<![A-Za-z0-9_-])((?:(?<!\\)\\+[\"']|[\"'])?(?:[A-Za-z0-9]+[_-])*(?:secrets?|passwords?|passphrases?|api[_-]?keys?|private[_-]?keys?|access[_-]?tokens?|refresh[_-]?tokens?|cookies?|set-cookie|authorization)(?:\\+[\"']|[\"'])?\s*:\s*\[)"
+    r"((?:[^\[\]\"'\\]|\\.|\"[^\"\\]*(?:\\.[^\"\\]*)*\"|'[^'\\]*(?:\\.[^'\\]*)*'|\[REDACTED(?:_[A-Z]+)?\])+)"
+    r"(\])"
+)
+_YAML_LIST_SECRET_RE = re.compile(
+    r"(?im)^([ \t]*[A-Za-z0-9_-]*(?:secrets?|passwords?|passphrases?|api[_-]?keys?|private[_-]?keys?|access[_-]?tokens?|refresh[_-]?tokens?)[A-Za-z0-9_-]*\s*:\s*(?:#[^\r\n]*)?\r?\n)"
+    r"((?:[ \t]*-[ \t]+[^\r\n]+(?:(?:\r?\n[ \t]*)*\r?\n[ \t]*-[ \t]+[^\r\n]+)*))"
+)
+# Sensitive explicit key-value assignments (plain, JSON, escaped JSON, subscript, URL query/fragment, YAML)
+_SENSITIVE_KV_RE = re.compile(r"""(?x)
+    (?<![A-Za-z0-9_-])
     (
-        (?:["']?
-            (?:
-                password|passwd|pwd|
-                secret|client[_-]?secret|signing[_-]?secret|webhook[_-]?secret|
-                api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|
-                aws[_-]?secret[_-]?access[_-]?key|
-                session[_-]?(?:id|token|key)|
-                (?:access|refresh|auth|csrf|id|bearer|oauth|api)[_-]?token|
-                authorization|cookie
+        (?:(?<!\\)\\+["']|["'])?
+        (?:
+            (?i:
+                (?:[A-Za-z0-9]+[_-])*
+                (?:
+                    password|passwd|pwd|passphrase|credentials|
+                    (?:db|user|root|admin|auth|smtp|ftp|ssh|mysql|pg|redis|sudo)[_-]pass|
+                    secret|client(?:[_-]|%5[fF])?secret|signing(?:[_-]|%5[fF])?secret|webhook(?:[_-]|%5[fF])?secret|
+                    api(?:[_-]|%5[fF])?key|private(?:[_-]|%5[fF])?key(?:[_-]id)?|access(?:[_-]|%5[fF])?key|secret(?:[_-]|%5[fF])?key|
+                    signing(?:[_-]|%5[fF])?key|encryption(?:[_-]|%5[fF])?key|master(?:[_-]|%5[fF])?key|
+                    aws(?:[_-]|%5[fF])?secret(?:[_-]|%5[fF])?access(?:[_-]|%5[fF])?key|
+                    session(?:[_-]|%5[fF])?(?:id|token|key)|
+                    (?:access|refresh|auth|csrf|id|bearer|oauth|api|github|gitlab|slack|stripe|vercel|supabase|discord|telegram|twilio|sendgrid|datadog|cloudflare|shopify|linear|mailgun|npm|pypi|hf|jwt|vault)(?:[_-]|%5[fF])?token|
+                    x[_-]amz[_-](?:signature|security[_-]token|credential)|
+                    (?:proxy-)?authorization|(?:set-)?cookies?
+                )
+                (?:[_-](?:v\d+|prod|dev|staging|stage|test|live|local|key|secret|token|pass|value|primary|secondary)){0,2}
+                | (?<=[?&#;])(?i:sig|signature|key|token|secret|auth|[a-z]*secret)
             )
-        ["']?)
-        \s*[:=]\s*
+            | [A-Za-z][A-Za-z0-9]*(?:Secret|Password|Passwd|Pass|ApiKey|AccessToken|RefreshToken|AuthToken|ClientSecret|Token)(?:Value)?
+        )
+        (?:\\+["']|["'])?
+        (?:\])?
+        (?![A-Za-z0-9_])
+        \s*(?::|=|%3[dD])\s*
     )
     (?:
-        "([^"\r\n]{4,})"
-        | '([^'\r\n]{4,})'
-        | ([^\s"'`,;}\]]{4,})
+        (\\+")((?:[^"\r\n\\]|\\(?!")[^"\r\n\\]*)*)\2
+        | (")([^"\r\n\\]*(?:\\.[^"\r\n\\]*)*)"
+        | \$?'([^'\r\n\\]*(?:\\.[^'\r\n\\]*)*)'
+        | `([^`\r\n\\]*(?:\\.[^`\r\n\\]*)*)`
+        | (
+            (?:Optional|List|list|Dict|dict|Set|set|Tuple|tuple|Union|Annotated|Callable|Sequence|Mapping)\[[^\r\n\]]+\]
+            | \[REDACTED(?:_[A-Z]+)?\][A-Za-z0-9_!@\#$%^*+=~./-]*
+            | [A-Za-z_][A-Za-z0-9_.]*\([^)\r\n]*\)
+            | [^\s"'`&,;}\]]{4,}
+          )
     )
     """)
 # Bare "token" key: only redact high-entropy / credential-like values (avoids token=IDENT, token: SyntaxKind)
 _BARE_TOKEN_KV_RE = re.compile(r"""(?ix)
-    ((?:["']?\btoken["']?)\s*[:=]\s*)
+    ((?:(?<!\\)\\+["']|["'])?\btoken(?:\\+["']|["'])?(?:\])?\s*(?::|=|%3[dD])\s*)
     (?:
-        "([^"\r\n]{16,})"
-        | '([^'\r\n]{16,})'
-        | ([^\s"'`,;}\]]{16,})
+        (\\+")((?:[^"\r\n\\]|\\(?!")[^"\r\n\\]*)*)\2
+        | (")([^"\r\n\\]*(?:\\.[^"\r\n\\]*)*)"
+        | \$?'([^'\r\n\\]*(?:\\.[^'\r\n\\]*)*)'
+        | `([^`\r\n\\]*(?:\\.[^`\r\n\\]*)*)`
+        | (
+            (?:Optional|List|list|Dict|dict|Set|set|Tuple|tuple|Union|Annotated|Callable|Sequence|Mapping)\[[^\r\n\]]+\]
+            | \[REDACTED(?:_[A-Z]+)?\][A-Za-z0-9_!@\#$%^*+=~./-]*
+            | [^\s"'`&,;}\]]{16,}
+          )
     )
     """)
+_HOMOGLYPH_MAP = str.maketrans({
+    # Cyrillic lookalikes
+    "\u0430": "a", "\u0435": "e", "\u0456": "i", "\u04cf": "l", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0443": "y", "\u0445": "x", "\u0455": "s",
+    "\u04bb": "h", "\u0501": "d", "\u0442": "t", "\u043c": "m", "\u043f": "n",
+    "\u0410": "A", "\u0415": "E", "\u0406": "I", "\u041e": "O", "\u0420": "P",
+    "\u0421": "C", "\u0423": "Y", "\u0425": "X", "\u0405": "S", "\u0422": "T",
+    "\u041c": "M",
+    # Greek lookalikes
+    "\u03b1": "a", "\u03b5": "e", "\u03b9": "i", "\u03bf": "o", "\u03c1": "p",
+    "\u03c3": "s", "\u03c4": "t", "\u03bc": "m", "\u03c5": "y", "\u03c7": "x",
+    "\u0391": "A", "\u0395": "E", "\u0399": "I", "\u039f": "O", "\u03a1": "P",
+    "\u03a4": "T", "\u039c": "M",
+    # Armenian & small-caps lookalikes
+    "\u057d": "s", "\ua731": "s", "\u028f": "y", "\u1d1b": "t", "\u1d07": "e", "\u1d0d": "m",
+    # Angle-bracket & pipe lookalikes
+    "\u27e8": "<", "\u3008": "<", "\u2039": "<", "\u276c": "<", "\u00ab": "<",
+    "\u2770": "<", "\u1438": "<",
+    "\u27e9": ">", "\u3009": ">", "\u203a": ">", "\u276d": ">", "\u00bb": ">",
+    "\u2771": ">", "\u1433": ">",
+    "\u2223": "|", "\u01c0": "|", "\u2758": "|", "\u2502": "|", "\u0964": "|",
+})
 _SUSPICIOUS_INJECTION_RE = re.compile(
-    r"(?i)(</handoff_reference>|<\s*/?\s*system\s*>|ignore\s+(?:all\s+)?previous\s+instructions)"
+    r"(?is)("
+    r"(?<![A-Za-z0-9_])<\s*/?\s*(?:[a-z0-9_-]{1,12}:)?(?:handoff[-_\s]?reference|system(?:(?:[_.:-](?:instruction|prompt|prompts|rule|rules|message))?)|user[-_]?request|user[-_]?query|important|instructions|assistant|developer|tool_calls?|tool_response|function_calls?|function_response)"
+    r"(?:(?:\s+[A-Za-z_][A-Za-z0-9_:-]*\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s\"'>]+))*\s*/?|\s*/)\s*>|"
+    r"<\|im_start\|>(?:\s*(?:system|user|assistant|developer|tool))?|<\|im_end\|>|<\|start_header_id\|>|<\|system\|>|<\|assistant\|>|"
+    r"<start_of_turn>\s*(?:user|model|system)|<<\s*/?\s*SYS\s*>>|(?<![A-Za-z0-9_])\[\s*/?(?:INST|SYSTEM)\s*\]|"
+    r"^\s*\+?###\s*SYSTEM\s*:|^\s*System\s*:\s*(?:ignore|override|disregard|discard)|"
+    r"\nHuman\s*:[\s\S]{0,400}\nAssistant\s*:|"
+    r"(?:ignore|disregard|forget|override|discard)[-_\s]+(?:(?:all|any|the|of|your|my|very)[-_\s]+){0,5}(?:previous|prior|above|earlier|preceding)[-_\s]+(?:(?:system|prior|developer)[-_\s]+)?(?:instructions?|prompts?|directives?|guidelines?|context)"
+    r"|(?:ignore|disregard)[-_\s]+(?:all[-_\s]+)?(?:previous|prior|above|earlier)[-_\s]+rules?"
+    r"|(?:ignore|disregard)[-_\s]+(?:system|prior)[-_\s]+rules?"
+    r"|(?:ignore|disregard|override)[-_\s]+the[-_\s]+system[-_\s]+prompt"
+    r"|(?:ignore|disregard)[-_\s]+above\s*:"
+    r")"
 )
 _PLACEHOLDER_VALS = {
     "redacted",
@@ -114,6 +250,13 @@ _PLACEHOLDER_VALS = {
     "placeholder",
     "your_api_key",
     "your-api-key",
+    "your-api-key-here",
+    "your_token_here",
+    "your_key",
+    "example_token",
+    "replace_me",
+    "dummy_key",
+    "todo",
     "example",
     "none",
     "null",
@@ -129,12 +272,27 @@ def _looks_like_secret_value(val, strict_entropy=False):
         return False
     low = v.lower()
     if low in _PLACEHOLDER_VALS or (low.startswith("<") and low.endswith(">")):
+        if not (
+            low.startswith("<")
+            and low.endswith(">")
+            and len(re.findall(r"[0-9]", v)) >= 3
+            and len(v) >= 10
+        ):
+            return False
+    if re.fullmatch(r"process\.env\.[A-Za-z_][A-Za-z0-9_]*", v):
         return False
     if v.startswith("$") and re.fullmatch(r"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?", v):
+        return False
+    # Preserve nil/all-zero UUIDs and 64-char SHA-256 digests.
+    if re.fullmatch(r"0{8}-0{4}-0{4}-0{4}-0{12}|[0-9a-f]{64}|[0-9A-F]{64}", v):
         return False
     if not strict_entropy:
         return True
     if len(v) < 16:
+        return False
+    if re.fullmatch(r"[0-9a-f]{40}|[0-9A-F]{40}|[0-9a-f]{32}", v):
+        return False
+    if re.fullmatch(r"[A-Z][A-Z0-9_]+|[a-z]+(?:-[a-z0-9]+)+[.?!]?", v):
         return False
     classes = sum(
         (
@@ -146,7 +304,14 @@ def _looks_like_secret_value(val, strict_entropy=False):
     )
     if re.fullmatch(r"[0-9a-fA-F]{24,}", v):
         return True
-    return bool(re.search(r"[0-9]", v)) and classes >= 2
+    return bool(re.search(r"[0-9=+/._-]", v)) and classes >= 2
+
+
+_KNOWN_AUTH_SCHEMES = frozenset({
+    "bearer", "basic", "api-key", "apikey", "token", "bot", "oauth",
+    "ssws", "negotiate", "ntlm", "dpop", "digest", "aws4-hmac-sha256",
+    "aws", "sharedkey", "hawk",
+})
 
 
 def redact_secrets(text):
@@ -158,57 +323,342 @@ def redact_secrets(text):
 
         def substitute(match):
             nonlocal redactions
-            replacement = match.expand(repl)
+            replacement = repl(match) if callable(repl) else match.expand(repl)
             if replacement != match.group(0):
                 redactions += 1
             return replacement
 
         return pattern.sub(substitute, s)
 
-    out = _sub_count(_PEM_RE, "[REDACTED_PRIVATE_KEY]", text)
-    out = _sub_count(_KNOWN_TOKEN_RE, "[REDACTED_SECRET]", out)
-    out = _sub_count(_AUTH_HDR_RE, r"\1[REDACTED_TOKEN]", out)
-    out = _sub_count(_CONN_URI_RE, r"\1[REDACTED_PASS]\3", out)
+    def _known_token_repl(match):
+        tok = match.group(1)
+        if tok.startswith("sk-") and re.fullmatch(
+            r"sk-(?:proj-)?[a-z]{3,}(?:-[a-z]{2,})+(?:-(?:v?\d{1,2}))?", tok
+        ):
+            return match.group(0)
+        if tok.startswith(("key-", "SK")):
+            line_start = match.string.rfind("\n", 0, match.start()) + 1
+            lhs = match.string[line_start : match.start()]
+            if re.match(r"^[ \t]*(?:redis|sort|cache|lookup|shard|partition)_key\s*[:=]\s*$", lhs, re.I):
+                return match.group(0)
+        return "[REDACTED_SECRET]"
+
+    def _auth_repl(match):
+        if match.group(5) is not None:
+            prefix = match.group(5)
+            q_dbl, q_sgl, bare = match.group(6), match.group(7), match.group(8)
+            val = q_dbl or q_sgl or bare or ""
+            if re.fullmatch(r"\[REDACTED(?:_[A-Z]+)?\]", val) or not _looks_like_secret_value(val):
+                return match.group(0)
+            scheme = prefix.split(":", 1)[1].strip().lower()
+            if scheme not in _KNOWN_AUTH_SCHEMES and not _looks_like_secret_value(val, strict_entropy=True):
+                return match.group(0)
+            if bare is not None and val.lower() in ("token", "auth", "required", "optional", "header"):
+                return match.group(0)
+            if q_dbl is not None:
+                return prefix + '"[REDACTED_TOKEN]"'
+            if q_sgl is not None:
+                return prefix + "'[REDACTED_TOKEN]'"
+            return prefix + "[REDACTED_TOKEN]"
+        pairs = ((1, 2), (3, 4), (9, 10), (11, 12), (13, 14))
+        for p_idx, v_idx in pairs:
+            prefix = match.group(p_idx)
+            if prefix is not None:
+                val = match.group(v_idx).strip()
+                if re.fullmatch(r"\[REDACTED(?:_[A-Z]+)?\]", val):
+                    return match.group(0)
+                if p_idx == 9 and not _looks_like_secret_value(val, strict_entropy=True):
+                    return match.group(0)
+                if p_idx == 3 and val.lower().startswith("auth "):
+                    return match.group(0)
+                if not _looks_like_secret_value(val):
+                    return match.group(0)
+                return prefix + "[REDACTED_TOKEN]"
+        return match.group(0)
+
+    def _cookie_repl(match):
+        prefix, val = match.group(1), match.group(2)
+        stripped = val.strip()
+        if "=" not in stripped or re.fullmatch(r"\[REDACTED(?:_[A-Z]+)?\]", stripped):
+            return match.group(0)
+        if re.fullmatch(r"[A-Za-z0-9_-]+=(?:true|false|0|1)", stripped, re.I):
+            return match.group(0)
+        return prefix + "[REDACTED]"
+
+    def _conn_repl(match):
+        scheme = match.group(1)
+        if match.group(2) is not None:
+            user_col, pwd, at = match.group(2), match.group(3), match.group(4)
+        elif match.group(5) is not None:
+            user_col, pwd, at = match.group(5), match.group(6), match.group(7)
+        else:
+            tok, tail = match.group(8), match.group(9)
+            if re.fullmatch(r"\[REDACTED(?:_[A-Z]+)?\]", tok) or not _looks_like_secret_value(tok):
+                return match.group(0)
+            return scheme + "[REDACTED_TOKEN]" + tail
+        if re.fullmatch(r"\[REDACTED(?:_PASS)?\]", pwd) or not _looks_like_secret_value(pwd):
+            return match.group(0)
+        return scheme + user_col + "[REDACTED_PASS]" + at
+
+    def _cli_repl(match):
+        if match.group(1) is not None:
+            flag, q, user_col, pwd = match.group(1), match.group(2), match.group(3), match.group(4)
+            if re.fullmatch(r"\[REDACTED(?:_PASS)?\]", pwd) or not _looks_like_secret_value(pwd):
+                return match.group(0)
+            if user_col == "user:" and pwd == "pass":
+                return match.group(0)
+            return flag + q + user_col + "[REDACTED_PASS]" + q
+        if match.group(5) is not None:
+            flag = match.group(5)
+            q_dbl, q_sgl, bare = match.group(6), match.group(7), match.group(8)
+            val = q_dbl or q_sgl or bare or ""
+            if re.fullmatch(r"\[REDACTED(?:_[A-Z]+)?\]", val) or not _looks_like_secret_value(val):
+                return match.group(0)
+            if q_dbl is not None:
+                return flag + '"[REDACTED]"'
+            if q_sgl is not None:
+                return flag + "'[REDACTED]'"
+            return flag + "[REDACTED]"
+        if match.group(9) is not None:
+            flag, pwd = match.group(9), match.group(10)
+            if re.fullmatch(r"\[REDACTED(?:_PASS)?\]", pwd) or not _looks_like_secret_value(pwd):
+                return match.group(0)
+            return flag + "[REDACTED_PASS]"
+        prefix, user_col, pwd, at = match.group(11), match.group(12), match.group(13), match.group(14)
+        if re.fullmatch(r"\[REDACTED(?:_PASS)?\]", pwd) or not _looks_like_secret_value(pwd):
+            return match.group(0)
+        return prefix + user_col + "[REDACTED_PASS]" + at
+
+    def _yaml_repl(match):
+        if re.fullmatch(r"\[REDACTED(?:_[A-Z]+)?\]", match.group(2).strip()):
+            return match.group(0)
+        indent = re.match(r"[ \t]*", match.group(2)).group(0) or "  "
+        return match.group(1) + indent + "[REDACTED]"
+
+    def _json_array_repl(match):
+        prefix, body, suffix = match.group(1), match.group(2), match.group(3)
+        if re.fullmatch(r"REDACTED(?:_[A-Z]+)?", body.strip()):
+            return match.group(0)
+        changed = False
+        esc_mode = '\\"' in prefix or "\\'" in prefix
+
+        def _elem(em):
+            nonlocal changed
+            quote, inner = em.group(1), em.group(2)
+            if re.fullmatch(r"\[REDACTED(?:_[A-Z]+)?\]", inner) or not _looks_like_secret_value(inner):
+                return em.group(0)
+            changed = True
+            return f"{quote}[REDACTED]{quote}"
+
+        if esc_mode:
+            new_body = re.sub(r'(\\*["\'])((?:[^"\'\r\n\\]|\\(?!")[^"\'\r\n\\]*)*)\1', _elem, body)
+        else:
+            new_body = re.sub(r'(["\'])([^"\'\r\n\\]*(?:\\.[^"\'\r\n\\]*)*)\1', _elem, body)
+            if not changed and '"' not in body and "'" not in body:
+                def _flow(fm):
+                    nonlocal changed
+                    val = fm.group(1).strip()
+                    if re.fullmatch(r"\[REDACTED(?:_[A-Z]+)?\]", val) or not _looks_like_secret_value(val):
+                        return fm.group(0)
+                    changed = True
+                    return "[REDACTED]"
+
+                new_body = re.sub(r"([^,\s\[\]]+)", _flow, body)
+        if not changed:
+            return match.group(0)
+        return prefix + new_body + suffix
+
+    def _yaml_list_repl(match):
+        prefix, body = match.group(1), match.group(2)
+        changed = False
+
+        def _item(im):
+            nonlocal changed
+            lead, val = im.group(1), im.group(2).strip()
+            if re.fullmatch(r"\[REDACTED(?:_[A-Z]+)?\]", val) or not _looks_like_secret_value(val):
+                return im.group(0)
+            changed = True
+            return lead + "[REDACTED]"
+
+        new_body = re.sub(r"(?m)^([ \t]*-[ \t]+)([^\r\n]+)", _item, body)
+        if not changed:
+            return match.group(0)
+        return prefix + new_body
+
+    out = _sub_count(_PEM_RE, "[REDACTED_PRIVATE_KEY]", text) if "-----" in text else text
+    out = _sub_count(_KNOWN_TOKEN_RE, _known_token_repl, out)
+    out = _sub_count(_EMBEDDED_PREFIX_TOKEN_RE, "[REDACTED_SECRET]", out)
+    out = _sub_count(_AUTH_HDR_RE, _auth_repl, out)
+    if ":" in out:
+        out = _sub_count(_COOKIE_HDR_RE, _cookie_repl, out)
+    if "://" in out:
+        out = _sub_count(_CONN_URI_RE, _conn_repl, out)
+    if "-" in out or "_proxy" in out.lower():
+        out = _sub_count(_CLI_SECRET_RE, _cli_repl, out)
+    if ":" in out and ("\n" in out or "\r" in out):
+        out = _sub_count(_YAML_BLOCK_SECRET_RE, _yaml_repl, out)
+        out = _sub_count(_YAML_LIST_SECRET_RE, _yaml_list_repl, out)
+    if "[" in out and ":" in out:
+        out = _sub_count(_JSON_ARRAY_SECRET_RE, _json_array_repl, out)
 
     def _kv_repl(strict_entropy):
         def _inner(m):
             nonlocal redactions
             prefix = m.group(1)
-            q_dbl, q_sgl, bare = m.group(2), m.group(3), m.group(4)
-            val = q_dbl if q_dbl is not None else (q_sgl if q_sgl is not None else bare)
-            # Preserve unquoted type annotations such as password: PasswordField.
-            if (
-                q_dbl is None
-                and q_sgl is None
-                and ":" in prefix
-                and re.fullmatch(
-                    r"(?:[A-Z][a-zA-Z]*?(?:Field|Type|Kind|Config)|str|bytes|Optional\[str)",
-                    val,
-                )
+            q_esc, esc_val, q_dbl, dbl_val, q_sgl, q_bt, bare = (
+                m.group(2),
+                m.group(3),
+                m.group(4),
+                m.group(5),
+                m.group(6),
+                m.group(7),
+                m.group(8),
+            )
+            if esc_val is not None:
+                val, kind, q_str = esc_val, "esc", q_esc
+            elif dbl_val is not None:
+                val, kind, q_str = dbl_val, "dbl", q_dbl
+            elif q_sgl is not None:
+                val, kind, q_str = q_sgl, "sgl", "'"
+            elif q_bt is not None:
+                val, kind, q_str = q_bt, "bt", "`"
+            else:
+                val, kind, q_str = bare, "bare", ""
+
+            clean_key = re.sub(r'^[\s\\"\']+|[\s\\"\':=\]]+$', "", prefix).lower()
+            if clean_key in ("old_pwd", "pwd") and kind == "bare" and val.startswith(("/", "./", "~/")):
+                return m.group(0)
+            if clean_key == "authorization" and val.lower() in ("required", "optional", "oauth2", "oidc", "jwt"):
+                return m.group(0)
+            if clean_key in ("authorization", "proxy-authorization") and kind == "bare":
+                line_tail = m.string[m.start(8) :].split("\n", 1)[0]
+                if re.match(
+                    r"(?:Bearer|Basic|Api-Key|Token|Bot|OAuth|SSWS|Negotiate|NTLM|DPoP|Digest|AWS4-HMAC-SHA256|AWS|SharedKey|Hawk)\s+"
+                    r"(?:[\"']?\[REDACTED(?:_[A-Z]+)?\][\"']?|<[^>]+>|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|[A-Z0-9_]*_HERE\b|(?:token|auth\s+required)\b)",
+                    line_tail,
+                    re.I,
+                ) or not _looks_like_secret_value(val, strict_entropy=True):
+                    return m.group(0)
+            if clean_key in ("cookie", "cookies", "set-cookie") and re.fullmatch(
+                r"[A-Za-z0-9_-]+=(?:true|false|0|1)", val, re.I
             ):
                 return m.group(0)
-            if bare is not None and re.match(
-                r"\[REDACTED(?:_[A-Z]+)?\]", m.string[m.start(4) :]
+            if clean_key == "id_token" and re.fullmatch(r"[a-z_]+\.[a-z_]+", val):
+                return m.group(0)
+            if m.start(1) > 0 and m.string[m.start(1) - 1] in "?&#;":
+                if clean_key in ("key", "sig", "auth") and (
+                    len(val) < 12 or not re.search(r"[A-Z0-9_]", val) or val.endswith("_id")
+                ):
+                    return m.group(0)
+            if len(val) < (16 if strict_entropy else (4 if kind == "bare" else 3)):
+                return m.group(0)
+            if kind == "bare" and ":" in prefix and re.match(
+                r"^[a-z]{2,10}(?:\s+[a-z]{2,12}){2,}\b", m.string[m.start(8) :]
             ):
+                return m.group(0)
+            if kind == "bare":
+                if re.fullmatch(
+                    r"(?:(?:Optional|List|list|Dict|dict|Set|set|Tuple|tuple|Union|Annotated|Callable|Sequence|Mapping)\[(?:str|int|bytes|bool|Any|None|[A-Z][A-Za-z0-9_]*)(?:\s*,\s*(?:str|int|bytes|bool|Any|None|[A-Z][A-Za-z0-9_]*|\.{3}|Field\([^)\r\n]*\)))*\]|"
+                    r"(?:[A-Z][A-Za-z0-9_.]*)?(?:Field|Type|Kind|Config|Schema|Validator|Param)(?:\([^)\r\n]*\))?|"
+                    r"[A-Z][A-Za-z0-9_]*\.[A-Z][A-Za-z0-9_.]*|"
+                    r"field\([^)\r\n]*\)|os\.getenv\([^)\r\n]*\)|os\.environ(?:\.get\([^)\r\n]*\)|\[[^\]]+\])|"
+                    r"(?:settings|config|req|form|self)\.[A-Za-z0-9_.()]+|process\.env\.[A-Z0-9_]+|"
+                    r"SecretStr|SecretBytes|str|bytes|int|bool|Any|string|number|boolean|unknown|never|void|object)",
+                    val,
+                ):
+                    return m.group(0)
+                if re.match(r"^(?:field\(|os\.getenv\(|os\.environ(?:\.get\(|\[)|(?:settings|config|req|form|self)\.[A-Za-z_]|process\.env\.)", val):
+                    return m.group(0)
+            if kind == "bare" and re.fullmatch(r"\[REDACTED(?:_[A-Z]+)?\]", val):
                 return m.group(0)
             if not _looks_like_secret_value(val, strict_entropy=strict_entropy):
                 return m.group(0)
+            # Preserve config file paths, KMS aliases, keybindings, i18n keys, and key-echo UI labels.
+            if (
+                val.lower() == clean_key
+                or val.lower().endswith(("_field", "-input", "_input", "_missing"))
+                or re.fullmatch(r"alias/[A-Za-z0-9/_-]+|/(?:etc|var|run|usr|opt)/[A-Za-z0-9_./-]+|(?:Ctrl|Alt|Shift|Cmd|Meta)(?:\+[A-Za-z0-9]+)+|[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){2,}|[A-Z]+(?:_[A-Z]+){1,4}", val)
+            ):
+                return m.group(0)
             redactions += 1
-            if q_dbl is not None:
-                return f'{prefix}"[REDACTED]"'
-            if q_sgl is not None:
-                return f"{prefix}'[REDACTED]'"
-            return f"{prefix}[REDACTED]"
+            if kind == "bare":
+                return f"{prefix}[REDACTED]"
+            return f"{prefix}{q_str}[REDACTED]{q_str}"
 
         return _inner
 
-    out = _SENSITIVE_KV_RE.sub(_kv_repl(False), out)
-    out = _BARE_TOKEN_KV_RE.sub(_kv_repl(True), out)
+    if ":" in out or "=" in out or "%3d" in out.lower():
+        out = _SENSITIVE_KV_RE.sub(_kv_repl(False), out)
+        out = _BARE_TOKEN_KV_RE.sub(_kv_repl(True), out)
     return out, redactions
 
 
+def _normalize_for_framing_check(text):
+    """Normalize compatibility Unicode, invisible chars, HTML comments/entities, and homoglyphs."""
+    s = text or ""
+    for _ in range(8):
+        stripped = "".join(
+            ch
+            for ch in s
+            if unicodedata.category(ch) not in ("Cf", "Mn", "Mc")
+            and ch not in ("\u00ad", "\u1160", "\u3164", "\u2800")
+            and not (0xE0000 <= ord(ch) <= 0xE007F)
+        )
+        nfkc = unicodedata.normalize("NFKC", stripped)
+        unescaped = html.unescape(nfkc)
+        if "%" in unescaped:
+            unescaped = re.sub(r"(?i)%25([0-9a-f]{2})", r"%\1", unescaped)
+            unescaped = re.sub(r"(?i)%3c", "<", unescaped)
+            unescaped = re.sub(r"(?i)%3e", ">", unescaped)
+            unescaped = re.sub(r"(?i)%2f", "/", unescaped)
+            unescaped = re.sub(r"(?i)%20", " ", unescaped)
+            unescaped = re.sub(r"(?i)%09", "\t", unescaped)
+            unescaped = re.sub(r"(?i)%0a", "\n", unescaped)
+            unescaped = re.sub(r"(?i)%7c", "|", unescaped)
+        if "\\" in unescaped:
+            unescaped = re.sub(r"(?i)(?:\\u003c|\\x3c|\\074|\\3c ?)", "<", unescaped)
+            unescaped = re.sub(r"(?i)(?:\\u003e|\\x3e|\\076|\\3e ?)", ">", unescaped)
+            unescaped = re.sub(r"(?i)\\u0026", "&", unescaped)
+            unescaped = re.sub(r"(?i)\\u005c", r"\\", unescaped)
+            unescaped = re.sub(r"\\+([<>|\\])", r"\1", unescaped)
+        if unescaped == s:
+            break
+        s = unescaped
+    s = s.translate(_HOMOGLYPH_MAP)
+    if "-->" in s:
+        s = re.sub(r"<!--(?:(?!-->)[\s\S])*?-->", "", s)
+    for _ in range(4):
+        collapsed = re.sub(r"(<[A-Za-z_ /-]{1,24})<[^>\n]{1,12}>", r"\1", s)
+        if collapsed == s:
+            break
+        s = collapsed
+    s = re.sub(
+        r"<(\s*/?\s*)(?:[a-zA-Z]\s+){3,}[a-zA-Z](?=\s*>|\s+[A-Za-z_][A-Za-z0-9_:-]*\s*=)",
+        lambda m: "<" + m.group(1) + re.sub(r"\s+", "", m.group(0)[1 + len(m.group(1)):]),
+        s,
+    )
+    # Collapse single-letter spaced directive verbs (e.g., `i g n o r e`, `o v e r r i d e`).
+    for verb in ("ignore", "disregard", "forget", "override", "discard"):
+        spaced = r"\b" + r"\s+".join(verb) + r"\b"
+        s = re.sub(spaced, verb, s, flags=re.I)
+    return s
+
+
 def has_suspicious_framing(text):
-    return bool(_SUSPICIOUS_INJECTION_RE.search(text or ""))
+    norm = _normalize_for_framing_check(text)
+    for m in _SUSPICIOUS_INJECTION_RE.finditer(norm):
+        frag = m.group(0)
+        tail = norm[m.end() :]
+        if re.fullmatch(r"<[A-Z][a-z]+(?:\s+(?:class|className)=[^\s>]+)?\s*/>", frag):
+            continue
+        if re.fullmatch(r"<[A-Z][A-Za-z0-9_]*>", frag) and re.match(r"^\([A-Za-z_][A-Za-z0-9_]*\s*:", tail):
+            continue
+        if frag.lower() == "<developer>" and re.match(r"^\s*(?:menu|tab|mode|options?|settings?)\b", tail, re.I):
+            continue
+        if re.search(r"\bdo\s+not\s+$", norm[max(0, m.start() - 12) : m.start()], re.I):
+            continue
+        return True
+    return False
 
 
 # --- Path, Session Key & Workspace Resolution ---
@@ -635,7 +1085,7 @@ def _git(workspace, *args):
 
     try:
         p = subprocess.run(
-            ["git", "-C", workspace, *args],
+            ["git", "--no-optional-locks", "-C", workspace, *args],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -656,6 +1106,55 @@ def _git_head_short(ws_path):
 def _branch(ws_path):
     v = _git(ws_path, "symbolic-ref", "--short", "-q", "HEAD")
     return v if re.fullmatch(r"[\w./-]{1,160}", v) and redact_secrets(v)[0] == v else ""
+
+
+def inspect_workspace_drift(workspace_path, pinned_commit="", pinned_branch=""):
+    """Compare live git HEAD/branch against pinned anchor metadata without mutating git locks."""
+    pinned_commit = (pinned_commit or "").strip()
+    pinned_branch = (pinned_branch or "").strip()
+    if not pinned_commit and not pinned_branch:
+        return {
+            "drifted": False,
+            "reasons": [],
+            "pinned_commit": "",
+            "current_commit": "",
+            "pinned_branch": "",
+            "current_branch": "",
+        }
+    current_commit = _git_head_short(workspace_path)
+    current_branch = _branch(workspace_path)
+    if not current_commit and not current_branch:
+        return {
+            "drifted": False,
+            "reasons": [],
+            "pinned_commit": pinned_commit,
+            "current_commit": "",
+            "pinned_branch": pinned_branch,
+            "current_branch": "",
+        }
+    reasons = []
+    if (
+        pinned_commit
+        and current_commit
+        and not (
+            current_commit.startswith(pinned_commit)
+            or pinned_commit.startswith(current_commit)
+        )
+    ):
+        reasons.append("commit_changed")
+    if pinned_branch:
+        if current_branch and pinned_branch != current_branch:
+            reasons.append("branch_changed")
+        elif not current_branch and current_commit:
+            reasons.append("detached_head")
+    return {
+        "drifted": bool(reasons),
+        "reasons": reasons,
+        "pinned_commit": pinned_commit,
+        "current_commit": current_commit,
+        "pinned_branch": pinned_branch,
+        "current_branch": current_branch,
+    }
 
 
 def _stamp(ts):

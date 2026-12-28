@@ -80,6 +80,15 @@ def prepare_scoped_reference(
     same_workspace = ref["workspace_id"] == ws["workspace_id"]
     if not same_workspace and not allow_cross_workspace:
         return {"ok": False, "error_code": "WORKSPACE_MISMATCH"}, None
+    if same_workspace:
+        drift = anchor.inspect_workspace_drift(
+            ws["workspace_path"], ref.get("base_commit", ""), ref.get("branch", "")
+        )
+        ref["workspace_drift"] = drift["drifted"]
+        ref["drift_details"] = drift
+    else:
+        ref["workspace_drift"] = False
+        ref["drift_details"] = None
     ref["acknowledged"] = False
     updated = anchor.parse_iso_ts(ref["updated_at"])
     days = max(0, (time.time() - updated) / 86400) if updated is not None else None
@@ -198,6 +207,19 @@ def _pin_legacy(cid, rec, ws):
     return None
 
 
+def _format_drift_ref(branch, commit, detached=False):
+    clean_branch = (
+        ("detached" if detached else (branch or ""))
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .strip()
+    )
+    clean_commit = (commit or "").replace("\r", " ").replace("\n", " ").strip()
+    if clean_branch and clean_commit:
+        return "%s@%s" % (clean_branch, clean_commit)
+    return clean_branch or clean_commit or "unknown"
+
+
 def _creating_in_workspace(wsid):
     from pathlib import Path
 
@@ -283,6 +305,24 @@ def offer(payload, *, session_start=False, pol):
         )
         if updated is not None and now - updated > pol["anchor_stale_days"] * 86400:
             text = "旧交接资料，仅在确认恢复时读取。 " + text
+        drift = anchor.inspect_workspace_drift(
+            ws["workspace_path"], ref.get("base_commit", ""), ref.get("branch", "")
+        )
+        if drift["drifted"]:
+            pinned_desc = _format_drift_ref(
+                drift["pinned_branch"], drift["pinned_commit"]
+            )
+            current_desc = _format_drift_ref(
+                drift["current_branch"],
+                drift["current_commit"],
+                detached="detached_head" in drift["reasons"],
+            )
+            prefix = "[Workspace drift: pinned %s, now %s] " % (
+                pinned_desc,
+                current_desc,
+            )
+            if len(prefix + text) <= pol["anchor_inject_max_chars"]:
+                text = prefix + text
         if len(text) > pol["anchor_inject_max_chars"]:
             return {}
         # Only a successful scoped read acknowledges this exact target and revision.
